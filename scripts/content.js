@@ -507,19 +507,39 @@
     // Stop any previous playback cleanly
     stopSpeaking();
 
-    // Smart Auto Mode: detect Bangla vs English (even mixed sentences)
+    // Explicit Banglish voice: transliterate everything and read as Bangla
+    if (settings.voice === 'bangla-banglish') {
+      const converted = SpeakItBanglish.transliterateBanglish(text);
+      showToast('Banglish → বাংলা', 'info', 1500);
+      speakBangla(converted);
+      return;
+    }
+
+    // Smart Auto Mode: detect Bangla, Banglish, or English (even mixed sentences)
     if (isAutoVoice(settings.voice)) {
       const segments = SpeakItText.splitByLanguage(text);
-      if (segments.length > 1) {
+      // Check for Banglish in Latin segments
+      const enrichedSegments = segments.map(seg => {
+        if (seg.lang === 'en' && SpeakItBanglish.isLikelyBanglish(seg.text)) {
+          return { lang: 'banglish', text: seg.text };
+        }
+        return seg;
+      });
+
+      if (enrichedSegments.length > 1) {
         isAutoMode = true;
-        autoSegments = segments;
+        autoSegments = enrichedSegments;
         autoSegmentIdx = 0;
         playNextAutoSegment();
         return;
       }
-      const single = segments[0];
+      const single = enrichedSegments[0];
       if (single && single.lang === 'bn') {
         speakBangla(single.text);
+      } else if (single && single.lang === 'banglish') {
+        const converted = SpeakItBanglish.transliterateBanglish(single.text);
+        showToast('Banglish সনাক্ত → বাংলায় পড়ছি', 'info', 1800);
+        speakBangla(converted);
       } else {
         speakSystem(SpeakItText.normalizeForSpeech(text, 'en'), true);
       }
@@ -548,6 +568,9 @@
     const seg = autoSegments[autoSegmentIdx++];
     if (seg.lang === 'bn') {
       speakBangla(seg.text, () => playNextAutoSegment());
+    } else if (seg.lang === 'banglish') {
+      const converted = SpeakItBanglish.transliterateBanglish(seg.text);
+      speakBangla(converted, () => playNextAutoSegment());
     } else {
       speakSystem(SpeakItText.normalizeForSpeech(seg.text, 'en'), true, () => playNextAutoSegment());
     }

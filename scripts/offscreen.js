@@ -20,9 +20,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     stopSpeaking(); // stop previous
     const { text, settings } = message;
     const useAuto = !settings.voice || settings.voice === 'auto';
+    const isBanglishVoice = settings.voice === 'bangla-banglish';
 
-    if (isBanglaVoice(settings.voice) || (useAuto && SpeakItText.hasBangla(text))) {
+    if (isBanglishVoice) {
+      // Explicit Banglish mode: transliterate and speak as Bangla
+      const converted = SpeakItBanglish.transliterateBanglish(text);
+      speakBangla(converted, settings);
+    } else if (isBanglaVoice(settings.voice) || (useAuto && SpeakItText.hasBangla(text))) {
       speakBangla(text, settings);
+    } else if (useAuto && SpeakItBanglish.isLikelyBanglish(text)) {
+      // Auto mode detected Banglish
+      const converted = SpeakItBanglish.transliterateBanglish(text);
+      speakBangla(converted, settings);
     } else {
       speakSystem(SpeakItText.normalizeForSpeech(text, 'en'), settings);
     }

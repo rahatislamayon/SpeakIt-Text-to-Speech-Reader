@@ -89,6 +89,7 @@
     bnGroup.label = 'BN — বাংলা';
     const bnVoices = [
       { id: 'bangla-female', name: 'বাংলা (Google TTS — Clear)' },
+      { id: 'bangla-banglish', name: 'Banglish → বাংলা (Social Media)' },
       { id: 'bangla-neural-female', name: 'বাংলা নারী Neural (নবনীতা — Local Server)' },
       { id: 'bangla-neural-male', name: 'বাংলা পুরুষ Neural (প্রদীপ — Local Server)' }
     ];
