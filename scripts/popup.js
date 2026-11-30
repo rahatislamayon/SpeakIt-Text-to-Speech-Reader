@@ -59,12 +59,11 @@
       positionRadios.forEach(r => { r.checked = r.value === pos; });
 
       // Set voice — if voices are loaded set directly, otherwise defer
-      if (settings.voice) {
-        if (voicesReady) {
-          voiceSelect.value = settings.voice;
-        } else {
-          voiceSelect.dataset.pendingVoice = settings.voice;
-        }
+      const desiredVoice = settings.voice || 'auto';
+      if (voicesReady) {
+        voiceSelect.value = desiredVoice;
+      } else {
+        voiceSelect.dataset.pendingVoice = desiredVoice;
       }
     });
   }
@@ -76,12 +75,22 @@
     voiceSelect.innerHTML = '';
     voicesReady = true;
 
-    // Add Bangla voices at the top (uses Google Translate TTS — always available)
+    // Add Smart Auto mode at the very top
+    const autoGroup = document.createElement('optgroup');
+    autoGroup.label = '✨ Recommended';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = 'Auto (বাংলা + English)';
+    autoGroup.appendChild(autoOpt);
+    voiceSelect.appendChild(autoGroup);
+
+    // Add Bangla voices (Google Translate TTS — always available, + Optional Neural Server)
     const bnGroup = document.createElement('optgroup');
     bnGroup.label = 'BN — বাংলা';
     const bnVoices = [
-      { id: 'bangla-female', name: 'বাংলা নারী (Bangla Female)' },
-      { id: 'bangla-male', name: 'বাংলা পুরুষ (Bangla Male)' }
+      { id: 'bangla-female', name: 'বাংলা (Google TTS — Clear)' },
+      { id: 'bangla-neural-female', name: 'বাংলা নারী Neural (নবনীতা — Local Server)' },
+      { id: 'bangla-neural-male', name: 'বাংলা পুরুষ Neural (প্রদীপ — Local Server)' }
     ];
     bnVoices.forEach(v => {
       const opt = document.createElement('option');

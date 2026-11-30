@@ -4,7 +4,11 @@
   "version": "1.0.0",
   "description": "Select any text on a webpage and have it read aloud instantly. Lightweight, private, and accessible text-to-speech extension.",
   "permissions": ["activeTab", "storage", "contextMenus", "offscreen"],
-  "host_permissions": ["https://translate.google.com/*"],
+  "host_permissions": [
+    "https://translate.google.com/*",
+    "http://127.0.0.1:5588/*",
+    "http://localhost:5588/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_icon": {
@@ -21,7 +25,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["scripts/content.js"],
+      "js": ["scripts/text-normalizer.js", "scripts/content.js"],
       "css": ["styles/content.css"],
       "run_at": "document_idle"
     }

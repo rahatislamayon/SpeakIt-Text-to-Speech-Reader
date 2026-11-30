@@ -19,11 +19,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'offscreen-speak') {
     stopSpeaking(); // stop previous
     const { text, settings } = message;
-    
-    if (isBanglaVoice(settings.voice)) {
+    const useAuto = !settings.voice || settings.voice === 'auto';
+
+    if (isBanglaVoice(settings.voice) || (useAuto && SpeakItText.hasBangla(text))) {
       speakBangla(text, settings);
     } else {
-      speakSystem(text, settings);
+      speakSystem(SpeakItText.normalizeForSpeech(text, 'en'), settings);
     }
     sendResponse({ success: true });
     return true;
@@ -41,6 +42,7 @@ function isBanglaVoice(voiceName) {
 }
 
 function stopSpeaking() {
+  currentSessionId++;
   if (isBanglaMode && banglaAudio) {
     banglaAudio.pause();
     banglaAudio.src = '';
@@ -73,44 +75,12 @@ function speakSystem(text, settings) {
   speechSynthesis.speak(utterance);
 }
 
-// ─── Bangla Pre-fetch Logic (same as content.js) ───
-
-function chunkText(text, maxLen) {
-  const chunks = [];
-  const sentences = text.match(/[^।\.!?]+[।\.!?]*/g) || [text];
-  let current = '';
-
-  for (const sentence of sentences) {
-    const trimmed = sentence.trim();
-    if (!trimmed) continue;
-
-    if (trimmed.length > maxLen) {
-      if (current) { chunks.push(current.trim()); current = ''; }
-      const words = trimmed.split(/\s+/);
-      let wordBuf = '';
-      for (const word of words) {
-        if ((wordBuf + ' ' + word).trim().length > maxLen) {
-          if (wordBuf) chunks.push(wordBuf.trim());
-          wordBuf = word;
-        } else {
-          wordBuf = wordBuf ? wordBuf + ' ' + word : word;
-        }
-      }
-      if (wordBuf) chunks.push(wordBuf.trim());
-    } else if ((current + ' ' + trimmed).trim().length > maxLen) {
-      chunks.push(current.trim());
-      current = trimmed;
-    } else {
-      current = current ? current + ' ' + trimmed : trimmed;
-    }
-  }
-  if (current.trim()) chunks.push(current.trim());
-  return chunks.length ? chunks : [text.slice(0, maxLen)];
-}
+// ─── Bangla Pre-fetch Logic (uses SpeakItText) ───
 
 function speakBangla(text, settings) {
   isBanglaMode = true;
-  banglaChunks = chunkText(text, BANGLA_TTS_CHUNK_SIZE);
+  const normalized = SpeakItText.normalizeForSpeech(text, 'bn');
+  banglaChunks = SpeakItText.chunkText(normalized, BANGLA_TTS_CHUNK_SIZE);
   banglaAudioElements = new Array(banglaChunks.length).fill(null);
   banglaChunkIdx = 0;
   currentSessionId++;
@@ -123,8 +93,17 @@ function speakBangla(text, settings) {
 function prefetchChunk(index, sessionId, settings, onFirstReady) {
   if (index >= banglaChunks.length || !isBanglaMode || sessionId !== currentSessionId) return;
 
+  const voiceForBangla = isBanglaVoice(settings.voice) ? settings.voice : 'bangla-female';
+
   chrome.runtime.sendMessage(
-    { action: 'bangla-tts', text: banglaChunks[index], speed: settings.rate },
+    {
+      action: 'bangla-tts',
+      text: banglaChunks[index],
+      speed: settings.rate || 1.0,
+      pitch: settings.pitch || 1.0,
+      voice: voiceForBangla,
+      lang: 'bn'
+    },
     (response) => {
       if (!isBanglaMode || sessionId !== currentSessionId) return;
 
@@ -135,7 +114,11 @@ function prefetchChunk(index, sessionId, settings, onFirstReady) {
       }
 
       const audioEl = new Audio(response.audio);
-      audioEl.volume = settings.volume || 1.0;
+      audioEl.volume = settings.volume ?? 1.0;
+      audioEl.preservesPitch = true;
+      if (!response.nativeRateApplied) {
+        audioEl.playbackRate = Math.min(4.0, Math.max(0.25, settings.rate || 1.0));
+      }
 
       audioEl.onplay = () => { isPlaying = true; };
       audioEl.onended = () => {

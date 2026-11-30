@@ -21,7 +21,7 @@
   };
 
   // ─── State ──────────────────────────────────────────────────
-  let settings = { enabled: true, voice: '', rate: 1, pitch: 1, volume: 1, buttonPosition: 'top-right' };
+  let settings = { enabled: true, voice: 'auto', rate: 1, pitch: 1, volume: 1, buttonPosition: 'top-right' };
   let speakBtn = null;
   let tooltip = null;
   let currentUtterance = null;
@@ -29,7 +29,12 @@
   let isPaused = false;
   let selectionTimeout = null;
   let banglaAudio = null;  // Audio element for Bangla TTS
+  let banglaAudioNativeRate = false;
   let isBanglaMode = false; // Track which engine is active
+  let audioCtx = null;
+  let autoSegments = [];
+  let autoSegmentIdx = 0;
+  let isAutoMode = false;
 
   // ─── Init ───────────────────────────────────────────────────
   loadSettings().then(() => {
@@ -42,6 +47,12 @@
   chrome.storage.onChanged.addListener((changes) => {
     for (const [key, { newValue }] of Object.entries(changes)) {
       settings[key] = newValue;
+    }
+    if (changes.rate && banglaAudio && !banglaAudioNativeRate) {
+      banglaAudio.playbackRate = Math.min(4.0, Math.max(0.25, settings.rate || 1.0));
+    }
+    if (changes.volume && banglaAudio) {
+      banglaAudio.volume = settings.volume ?? 1.0;
     }
     if (changes.enabled) {
       if (settings.enabled) {
@@ -255,55 +266,72 @@
     }
   }
 
-  // ─── Bangla TTS (Direct Google Translate — no server needed) ─
+  // ─── Bangla & Auto TTS ──────────────────────────────────────
   function isBanglaVoice(voiceName) {
     return voiceName && voiceName.startsWith('bangla-');
   }
 
-  /** Split text into chunks at sentence boundaries, respecting the character limit */
-  function chunkText(text, maxLen) {
-    const chunks = [];
-    // Split on sentence-ending punctuation (।, ., !, ?)
-    const sentences = text.match(/[^।\.!?]+[।\.!?]*/g) || [text];
-    let current = '';
+  function isAutoVoice(voiceName) {
+    return !voiceName || voiceName === 'auto';
+  }
 
-    for (const sentence of sentences) {
-      const trimmed = sentence.trim();
-      if (!trimmed) continue;
+  function getBestEnglishVoice(voices) {
+    const enVoices = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('en'));
+    if (!enVoices.length) return null;
+    // Prefer high-quality neural / Google / natural voices
+    return (
+      enVoices.find(v => /natural|neural/i.test(v.name)) ||
+      enVoices.find(v => /google us english/i.test(v.name)) ||
+      enVoices.find(v => /google/i.test(v.name)) ||
+      enVoices.find(v => v.default) ||
+      enVoices[0]
+    );
+  }
 
-      if (trimmed.length > maxLen) {
-        // Long sentence — split on commas/spaces
-        if (current) { chunks.push(current.trim()); current = ''; }
-        const words = trimmed.split(/\s+/);
-        let wordBuf = '';
-        for (const word of words) {
-          if ((wordBuf + ' ' + word).trim().length > maxLen) {
-            if (wordBuf) chunks.push(wordBuf.trim());
-            wordBuf = word;
-          } else {
-            wordBuf = wordBuf ? wordBuf + ' ' + word : word;
-          }
-        }
-        if (wordBuf) chunks.push(wordBuf.trim());
-      } else if ((current + ' ' + trimmed).trim().length > maxLen) {
-        chunks.push(current.trim());
-        current = trimmed;
-      } else {
-        current = current ? current + ' ' + trimmed : trimmed;
-      }
+  /** Apply subtle vocal presence EQ + gentle compression for clearer speech */
+  function attachAudioClarity(audioEl) {
+    try {
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) return;
+      if (!audioCtx) audioCtx = new AudioContextCtor();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+
+      const source = audioCtx.createMediaElementSource(audioEl);
+      const highpass = audioCtx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 90;
+
+      const presence = audioCtx.createBiquadFilter();
+      presence.type = 'highshelf';
+      presence.frequency.value = 2600;
+      presence.gain.value = 3.5;
+
+      const compressor = audioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -20;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 3;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.15;
+
+      source.connect(highpass);
+      highpass.connect(presence);
+      presence.connect(compressor);
+      compressor.connect(audioCtx.destination);
+    } catch (e) {
+      // Fallback gracefully to direct audio element playback
     }
-    if (current.trim()) chunks.push(current.trim());
-    return chunks.length ? chunks : [text.slice(0, maxLen)];
   }
 
   let banglaChunks = [];
   let banglaAudioElements = [];
   let banglaChunkIdx = 0;
   let banglaSessionId = 0; // Prevent race conditions on rapid clicks
+  let banglaOnDoneCallback = null;
 
-  function speakBangla(text) {
+  function speakBangla(text, onDone = null) {
     updateButtonState('loading');
     isBanglaMode = true;
+    banglaOnDoneCallback = onDone;
     const currentSessionId = ++banglaSessionId;
 
     // Stop any previous playback
@@ -311,8 +339,9 @@
       banglaAudio.pause();
       banglaAudio = null;
     }
-    
-    banglaChunks = chunkText(text, BANGLA_TTS_CHUNK_SIZE);
+
+    const normalized = SpeakItText.normalizeForSpeech(text, 'bn');
+    banglaChunks = SpeakItText.chunkText(normalized, BANGLA_TTS_CHUNK_SIZE);
     banglaAudioElements = new Array(banglaChunks.length).fill(null);
     banglaChunkIdx = 0;
 
@@ -326,8 +355,17 @@
   function prefetchChunk(index, sessionId, onFirstReady) {
     if (index >= banglaChunks.length || !isBanglaMode || sessionId !== banglaSessionId) return;
 
+    const voiceForBangla = isBanglaVoice(settings.voice) ? settings.voice : 'bangla-female';
+
     chrome.runtime.sendMessage(
-      { action: 'bangla-tts', text: banglaChunks[index], speed: settings.rate },
+      {
+        action: 'bangla-tts',
+        text: banglaChunks[index],
+        speed: settings.rate || 1.0,
+        pitch: settings.pitch || 1.0,
+        voice: voiceForBangla,
+        lang: 'bn'
+      },
       (response) => {
         if (!isBanglaMode || sessionId !== banglaSessionId) return; // aborted or superseded
 
@@ -345,7 +383,13 @@
 
         // Create the audio element for this chunk
         const audioEl = new Audio(response.audio);
-        audioEl.volume = settings.volume;
+        audioEl.volume = settings.volume ?? 1.0;
+        audioEl.preservesPitch = true;
+        audioEl._nativeRateApplied = !!response.nativeRateApplied;
+        if (!audioEl._nativeRateApplied) {
+          audioEl.playbackRate = Math.min(4.0, Math.max(0.25, settings.rate || 1.0));
+        }
+        attachAudioClarity(audioEl);
 
         audioEl.onplay = () => {
           isPlaying = true;
@@ -381,6 +425,7 @@
     if (index === 0) {
       isPlaying = false;
       isBanglaMode = false;
+      isAutoMode = false;
       banglaAudio = null;
       updateButtonState('error');
       showToast(msg, 'error');
@@ -394,22 +439,30 @@
   function playNextBanglaChunk() {
     if (banglaChunkIdx >= banglaChunks.length) {
       // All chunks finished
-      isPlaying = false;
-      isPaused = false;
       isBanglaMode = false;
       banglaAudio = null;
       banglaAudioElements = []; // free memory
+
+      if (banglaOnDoneCallback) {
+        const cb = banglaOnDoneCallback;
+        banglaOnDoneCallback = null;
+        cb();
+        return;
+      }
+
+      isPlaying = false;
+      isPaused = false;
       updateButtonState('idle');
       setTimeout(() => { if (!isPlaying) hideButton(); }, 800);
       return;
     }
 
     const audioEl = banglaAudioElements[banglaChunkIdx];
-    
+
     if (!audioEl) {
       // Chunk hasn't finished downloading yet, wait a bit
       updateButtonState('loading');
-      setTimeout(playNextBanglaChunk, 200);
+      setTimeout(playNextBanglaChunk, 150);
       return;
     }
 
@@ -417,6 +470,7 @@
       // Encountered a fetch error on this chunk
       isPlaying = false;
       isBanglaMode = false;
+      isAutoMode = false;
       banglaAudio = null;
       updateButtonState('error');
       showToast(audioEl.error, 'error');
@@ -425,10 +479,17 @@
     }
 
     banglaAudio = audioEl;
+    banglaAudioNativeRate = !!audioEl._nativeRateApplied;
+    if (!banglaAudioNativeRate) {
+      banglaAudio.playbackRate = Math.min(4.0, Math.max(0.25, settings.rate || 1.0));
+    }
+    banglaAudio.volume = settings.volume ?? 1.0;
+
     banglaAudio.play().catch(e => {
       console.error('[SpeakIt] Play error:', e);
       isPlaying = false;
       isBanglaMode = false;
+      isAutoMode = false;
       updateButtonState('error');
       showToast(`Play error: ${e.message}`, 'error');
       setTimeout(() => updateButtonState('idle'), 3000);
@@ -443,31 +504,78 @@
       return;
     }
 
-    // Route to Google Translate TTS if a Bangla voice is selected
+    // Stop any previous playback cleanly
+    stopSpeaking();
+
+    // Smart Auto Mode: detect Bangla vs English (even mixed sentences)
+    if (isAutoVoice(settings.voice)) {
+      const segments = SpeakItText.splitByLanguage(text);
+      if (segments.length > 1) {
+        isAutoMode = true;
+        autoSegments = segments;
+        autoSegmentIdx = 0;
+        playNextAutoSegment();
+        return;
+      }
+      const single = segments[0];
+      if (single && single.lang === 'bn') {
+        speakBangla(single.text);
+      } else {
+        speakSystem(SpeakItText.normalizeForSpeech(text, 'en'), true);
+      }
+      return;
+    }
+
+    // Route to Bangla TTS if a Bangla voice is selected
     if (isBanglaVoice(settings.voice)) {
       speakBangla(text);
       return;
     }
 
+    speakSystem(SpeakItText.normalizeForSpeech(text, 'en'), false);
+  }
+
+  function playNextAutoSegment() {
+    if (!isAutoMode || autoSegmentIdx >= autoSegments.length) {
+      isAutoMode = false;
+      isPlaying = false;
+      isPaused = false;
+      updateButtonState('idle');
+      setTimeout(() => { if (!isPlaying) hideButton(); }, 800);
+      return;
+    }
+
+    const seg = autoSegments[autoSegmentIdx++];
+    if (seg.lang === 'bn') {
+      speakBangla(seg.text, () => playNextAutoSegment());
+    } else {
+      speakSystem(SpeakItText.normalizeForSpeech(seg.text, 'en'), true, () => playNextAutoSegment());
+    }
+  }
+
+  function speakSystem(text, useBestEnglish = false, onDone = null) {
     // Check API availability
     if (!('speechSynthesis' in window)) {
       showToast('Text-to-speech not supported in this browser', 'error');
       return;
     }
 
-    // Stop any ongoing speech
     speechSynthesis.cancel();
 
     const utterance = new SpeechSynthesisUtterance(text);
 
     // Apply settings
-    utterance.rate = settings.rate;
-    utterance.pitch = settings.pitch;
-    utterance.volume = settings.volume;
+    utterance.rate = settings.rate || 1.0;
+    utterance.pitch = settings.pitch || 1.0;
+    utterance.volume = settings.volume ?? 1.0;
 
     // Find voice
     const voices = speechSynthesis.getVoices();
-    if (settings.voice) {
+    if (useBestEnglish) {
+      const bestEn = getBestEnglishVoice(voices);
+      if (bestEn) utterance.voice = bestEn;
+      utterance.lang = 'en-US';
+    } else if (settings.voice) {
       const match = voices.find(v => v.name === settings.voice);
       if (match) utterance.voice = match;
     }
@@ -481,6 +589,10 @@
     };
 
     utterance.onend = () => {
+      if (onDone) {
+        onDone();
+        return;
+      }
       isPlaying = false;
       isPaused = false;
       updateButtonState('idle');
@@ -492,6 +604,7 @@
       console.error('[SpeakIt] Speech error:', e.error);
       isPlaying = false;
       isPaused = false;
+      isAutoMode = false;
       updateButtonState('error');
       showToast('Speech error: ' + e.error, 'error');
       setTimeout(() => updateButtonState('idle'), 1500);
@@ -522,11 +635,17 @@
   }
 
   function stopSpeaking() {
+    banglaSessionId++;
+    banglaOnDoneCallback = null;
+    isAutoMode = false;
+    autoSegments = [];
+    autoSegmentIdx = 0;
     if (isBanglaMode && banglaAudio) {
       banglaAudio.pause();
       banglaAudio.currentTime = 0;
       banglaAudio = null;
     }
+    banglaAudioElements = [];
     speechSynthesis.cancel();
     isPlaying = false;
     isPaused = false;
